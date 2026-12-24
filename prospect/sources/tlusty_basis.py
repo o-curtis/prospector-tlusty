@@ -135,14 +135,62 @@ def _air2vac(wave_air):
     filters, and reduced JWST/DESI/PypeIt spectra are all on vacuum
     wavelengths.  The library is therefore converted to vacuum once, when
     the cache is built, so that every component of the composite model and
-    the data share one frame.  Formula from Allen's Astrophysical Quantities
-    (as used by sedpy.observate.air2vac); the correction is +2.3 Å (82 km/s)
-    at 8500 Å.
+    the data share one frame.  A cache records its frame as ``wave_frame``;
+    one that does not is checked when it is loaded (see _cache_frame) and
+    converted here if it is on air wavelengths.  Formula from Allen's
+    Astrophysical Quantities (as used by sedpy.observate.air2vac); the
+    correction is +2.3 Å (82 km/s) at 8500 Å.
     """
     ss = 1e4 / wave_air
     return wave_air * (1.0 + 6.4328e-5
                        + 2.94981e-2 / (146.0 - ss ** 2)
                        + 2.5540e-4 / (41.0 - ss ** 2))
+
+
+# Ca II 8542 line core [Å] in the two frames; used by _cache_frame.
+_CAII8542_AIR = 8542.09
+_CAII8542_VAC = 8544.44
+
+
+def _cache_frame(wave, flux, teff):
+    """
+    Wavelength frame, 'air' or 'vacuum', of a cache that does not record one.
+
+    A cache without ``wave_frame`` (for example one resampled directly from
+    the .spec files, which are on air wavelengths) is identified from where
+    the Ca II 8542 line core falls in its 4000-6500 K models: 8542.09 Å in
+    air, 8544.44 Å in vacuum.  If the cache has no such model or does not
+    resolve the line, it is taken to be on vacuum wavelengths and a warning
+    is issued.
+    """
+    win = (wave > 8530.0) & (wave < 8556.0)
+    sel = (teff >= 4000.0) & (teff <= 6500.0)
+    cores = []
+    if win.sum() >= 5:
+        w = wave[win]
+        for f in flux[sel][:, win]:
+            if not np.all(np.isfinite(f)):
+                continue
+            j = int(np.argmin(f))
+            if 0 < j < len(f) - 1:
+                a, b, c = f[j - 1], f[j], f[j + 1]
+                curv = a - 2.0 * b + c
+                shift = 0.5 * (a - c) / curv if curv > 0 else 0.0
+                cores.append(w[j] + shift * (w[j + 1] - w[j]))
+    core = np.median(cores) if cores else np.nan
+    d_air, d_vac = abs(core - _CAII8542_AIR), abs(core - _CAII8542_VAC)
+    if not min(d_air, d_vac) < 1.2:
+        warnings.warn("Could not identify the wavelength frame of this cache; "
+                      "taking it to be on vacuum wavelengths.")
+        return 'vacuum'
+    return 'air' if d_air < d_vac else 'vacuum'
+
+
+def _npz_frame(data, wave, flux, teff):
+    """Frame recorded in an open .npz cache, or the one found by _cache_frame."""
+    if 'wave_frame' in data.files:
+        return str(data['wave_frame'])
+    return _cache_frame(wave, flux, teff)
 
 
 # =============================================================================
@@ -293,6 +341,7 @@ class TLUSTYBasis:
         Print progress during cache construction.  Default: True.
     cache_file : str, optional
         Pre-built .npz cache path.  Loaded if exists; built and saved if not.
+        A cache on air wavelengths is converted to vacuum when it is loaded.
     dust_law : str, optional
         Extinction law applied to the photosphere in get_galaxy_spectrum().
         Options: 'none' (default, no attenuation), 'smc' (Gordon+2003),
@@ -349,7 +398,8 @@ class TLUSTYBasis:
                 np.savez_compressed(cache_file,
                                     wave=self.wave,
                                     flux=self._flux.astype(np.float32),
-                                    meta=np.array(self._meta, dtype=object))
+                                    meta=np.array(self._meta, dtype=object),
+                                    wave_frame='vacuum')
                 if verbose:
                     print(f"  Saved cache to {cache_file}", flush=True)
 
@@ -460,7 +510,7 @@ class TLUSTYBasis:
 
     # ------------------------------------------------------------------
     def _load_npz(self, cache_file):
-        """Load a previously saved .npz cache."""
+        """Load a previously saved .npz cache onto vacuum wavelengths."""
         data = np.load(cache_file, allow_pickle=True)
         self.wave  = data['wave'].astype(np.float64)
         flux_raw   = data['flux']
@@ -470,6 +520,8 @@ class TLUSTYBasis:
         self._T    = np.array([m['T']    for m in meta_arr], dtype=np.float64)
         self._logg = np.array([m['logg'] for m in meta_arr], dtype=np.float64)
         self._MH   = np.array([m['MH']   for m in meta_arr], dtype=int)
+        if _npz_frame(data, self.wave, self._flux, self._T) == 'air':
+            self.wave = _air2vac(self.wave)
 
     # ------------------------------------------------------------------
     def _load_xi10_npz(self, cache_file, verbose=True):
@@ -480,6 +532,16 @@ class TLUSTYBasis:
         T_v10    = np.array([m['T']    for m in meta_v10], dtype=np.float64)
         logg_v10 = np.array([m['logg'] for m in meta_v10], dtype=np.float64)
         MH_v10   = np.array([m['MH']   for m in meta_v10], dtype=int)
+
+        # Put the v10 models on the vacuum grid of the main cache.
+        if 'wave' in data.files:
+            wave_v10 = data['wave'].astype(np.float64)
+            if _npz_frame(data, wave_v10, flux_v10, T_v10) == 'air':
+                wave_v10 = _air2vac(wave_v10)
+            if (len(wave_v10) != len(self.wave)
+                    or not np.allclose(wave_v10, self.wave, rtol=1e-7, atol=0.0)):
+                flux_v10 = np.array([np.interp(self.wave, wave_v10, f)
+                                     for f in flux_v10])
 
         self._logg_flux_v10 = {}
         n_v10 = {}

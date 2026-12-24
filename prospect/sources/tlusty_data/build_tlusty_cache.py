@@ -6,7 +6,7 @@ Reads 233 ASCII two-column files (wavelength AA, surface F_lambda erg/s/cm2/AA)
 at R~430,000, convolves each to R=5000 on a uniform log-lambda grid, and saves:
 
   tlusty_r5000.npz
-    wave  : (N_pix,)         Angstrom, log-spaced at R=5000
+    wave  : (N_pix,)         vacuum Angstrom, log-spaced at R=5000
     flux  : (N_models, N_pix) float32, surface F_lambda [erg/s/cm2/AA]
     meta  : (N_models,)       object array of dicts: {T, logg, MH}
 
@@ -28,6 +28,15 @@ if len(sys.argv) > 1:
     SPEC_DIR = sys.argv[1]
 
 OUT_PATH = os.path.join(os.path.dirname(__file__), 'tlusty_r5000.npz')
+
+
+def air2vac(wave_air):
+    """Standard-air wavelengths [AA] to vacuum (as tlusty_basis._air2vac)."""
+    ss = 1e4 / wave_air
+    return wave_air * (1.0 + 6.4328e-5
+                       + 2.94981e-2 / (146.0 - ss ** 2)
+                       + 2.5540e-4 / (41.0 - ss ** 2))
+
 
 # Output grid: full TLUSTY wavelength range at R=5000
 R_OUT  = 5000
@@ -70,7 +79,7 @@ t0 = time.time()
 
 for i, rec in enumerate(records):
     raw   = np.loadtxt(rec['file'])
-    w_raw = raw[:, 0].astype(np.float64)
+    w_raw = air2vac(raw[:, 0].astype(np.float64))   # .spec files are air; cache is vacuum
     f_raw = raw[:, 1].astype(np.float64)
 
     # Buffer slightly beyond output range to avoid edge ringing
@@ -103,7 +112,8 @@ for i, rec in enumerate(records):
 
 # Save
 meta = np.array(records, dtype=object)
-np.savez_compressed(OUT_PATH, wave=w_cen, flux=flux_out, meta=meta)
+np.savez_compressed(OUT_PATH, wave=w_cen, flux=flux_out, meta=meta,
+                    wave_frame='vacuum')
 print(f'\nSaved {OUT_PATH}')
 print(f'  flux shape: {flux_out.shape}  wave shape: {w_cen.shape}')
 print(f'  Elapsed: {time.time()-t0:.0f} s')
